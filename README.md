@@ -3,7 +3,7 @@
 A local server for receiving, storing, and displaying debug streams from the Loxone Miniserver.  
 Data is received via UDP and managed through a web interface in the browser.
 
-![Loxone Debug Server](https://img.shields.io/badge/Version-1.06-69A533?style=flat-square)
+![Loxone Debug Server](https://img.shields.io/badge/Version-1.10-69A533?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Flask](https://img.shields.io/badge/Flask-3.0+-000000?style=flat-square&logo=flask)
 
@@ -79,27 +79,51 @@ The server listens on **UDP port 7777** for incoming debug packets from the Loxo
 
 ### Dashboard
 
-Real-time overview of all active and ended debug streams.
+Overview in three levels. Active streams and ended sessions are shown separately, one row per installation.
 
-| Column | Description |
-|--------|-------------|
-| Status | Active (green dot) or Ended |
-| IP Address | Source IP of the Miniserver |
-| Start | Time of the first packet |
-| Runtime / Duration | How long the stream has been / was running (auto-formatted: s / min s / h min s) |
-| Last Packet | How many seconds ago data was last received |
-| Volume | Amount of data received |
-| Serial Number | Serial number (= MAC) of the sending Miniserver. Shown as `504F94··19C2` until the full number has been seen in a log message |
-| Assigned To | User responsible for this session — select from dropdown, saved instantly |
+1. **Dashboard** — one row per installation (Gateway with its Clients, or a single Miniserver)
+2. **Installation** — all its Miniservers with role (Gateway / Client), IP, serial number and recorded period; *Live* button if active
+3. **Miniserver** — all sessions, running ones first, then past ones by month, with period, duration, volume and assigned user
 
-**Actions per stream:**
+Installations with only one Miniserver open directly at level 3. From level 2 on, running and past sessions are shown together.
 
-- **Folder** — opens the file browser for this stream
-- **ZIP** — downloads all log files as a ZIP archive
-- **Live** — opens the live stream terminal *(active streams only)*
-- **Delete** — deletes the entire folder including all log files and removes it from the dashboard immediately
+- **Gateway / Client** is detected from the status messages both sides send about every 10 seconds (`MS state received … from <client>` / `MS intercom send state data … to <gateway>`)
+- A serial number is shown as `504F94··19C2` until the full number has been seen in a log message
+- Folders recorded before V1.07 may mix several senders and are listed by IP unless the serial number is certain
+
+**Actions per session:** *Folder* (file browser), *ZIP* (download), *Live* (active only), *Delete* (ended only)
 
 The page refreshes automatically every 10 seconds.
+
+---
+
+### API
+
+`GET /api/sessions` returns the active sessions as JSON.
+
+```bash
+curl -H "X-API-Key: <key>" http://<server>:8080/api/sessions
+```
+
+- The key is generated automatically and shown under *Settings → API access*, where it can also be replaced
+- Clients that cannot send headers can use `?key=<key>` (the key then appears in the server's console output)
+- `?status=ended` or `?status=all` also returns past sessions
+
+```json
+{
+  "version": "V1.10", "time": "2026-12-16T12:14:37+01:00", "count": 1,
+  "sessions": [{
+    "status": "active", "ip": "192.168.178.211", "source_ip": "203.0.113.7",
+    "serial": "504F94D0A18C", "serial_suffix": "A18C",
+    "role": "client", "gateway_serial": "504F94D019C2",
+    "start": "2026-12-16T12:14:23+01:00", "last_packet": "2026-12-16T12:14:37+01:00",
+    "duration_seconds": 14, "bytes": 731927,
+    "folder": "192.168.178.211_2026-12-16_12-14-23"
+  }]
+}
+```
+
+`ip` is the Miniserver's own address, `source_ip` the address the packets came from. `serial` is `null` until the full number is known.
 
 ---
 
@@ -196,7 +220,7 @@ UDP/
     └── 192.168.1.100_2026-04-25_14-30-00/
         ├── 2026-04-25_14-30-00.log     # text log in Loxone Config monitor layout
         ├── 2026-04-25_14-30-00.LxMon   # Loxone Config monitor file (byte-identical format)
-        └── stream.json                 # sender IP, external IP, serial number
+        └── stream.json                 # sender IP, external IP, serial number, gateway/client role
 ```
 
 > `users.json`, `settings.json`, `audit.json`, `assignments.json` and the `logs/` folder are listed in `.gitignore` and are not uploaded to the repository.
@@ -225,6 +249,13 @@ In Loxone Config under **Miniserver → Settings → Logging & Monitoring**:
 ---
 
 ## Changelog
+
+### V1.10
+- **API:** `GET /api/sessions` lists active (optionally ended) sessions with IP, serial number and role, protected by an API key
+- **Grouped dashboard:** installation → Gateway / Client → sessions by period, for active and ended sessions
+- Gateway and Client are recognised and linked automatically; existing folders are scanned once after the update
+- Fixed: the configured UDP port was ignored, the server always listened on 7777
+- Fixed: the confirmation before deleting, restarting etc. never appeared
 
 ### V1.09
 - **`.log` in Loxone Config monitor layout:** `TelegramID IP Miniserver-time Text` — verified against a Loxone Config text export (5,896 telegrams / 8,884 rows): all rows identical except where Loxone Config itself prints garbage (random negative numbers in `ICMP Ping …us` / `LOXONE Config data command …`, and memory garbage after telegrams without a terminating null byte) — the server writes the real values there
