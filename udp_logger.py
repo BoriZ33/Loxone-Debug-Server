@@ -6,7 +6,7 @@ Loxone Debug Server V1.02
   - Standard-Login: admin / admin  (bitte sofort aendern)
 """
 
-import io, json, os, re, socket, struct, sys, threading, hashlib, secrets, time, shutil, zipfile, subprocess
+import html, io, json, os, re, socket, struct, sys, threading, hashlib, secrets, time, shutil, zipfile, subprocess
 from datetime import datetime
 from pathlib import Path
 from flask import (Flask, request, send_file, redirect, url_for,
@@ -14,15 +14,13 @@ from flask import (Flask, request, send_file, redirect, url_for,
 from functools import wraps
 
 # ── Konfiguration ──────────────────────────────────────────────────────────
-UDP_PORT       = 7777
-HTTP_PORT      = 8080
 LOG_BASE_DIR   = Path("logs")
 USERS_FILE       = Path("users.json")
 AUDIT_FILE       = Path("audit.json")
 SETTINGS_FILE    = Path("settings.json")
 ASSIGNMENTS_FILE = Path("assignments.json")
 STREAM_TIMEOUT = 30
-VERSION        = "V1.09"
+VERSION        = "V1.10"
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)
@@ -70,6 +68,14 @@ def load_settings() -> dict:
 
 def save_settings(s: dict):
     SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+
+def api_key() -> str:
+    """API-Schlüssel aus settings.json; wird beim ersten Zugriff erzeugt."""
+    cfg = load_settings()
+    if not cfg.get("api_key"):
+        cfg["api_key"] = secrets.token_hex(24)
+        save_settings(cfg)
+    return cfg["api_key"]
 
 def load_assignments() -> dict:
     if not ASSIGNMENTS_FILE.exists():
@@ -197,6 +203,15 @@ TRANSLATIONS = {
         "update_checking": "Prüfe…", "update_pulling": "Wird geladen…",
         "update_pull_ok": "Update installiert – bitte Server neu starten.", "update_pull_fail": "Update fehlgeschlagen",
         "audit_update_check": "Update geprüft", "audit_git_pull": "Update installiert",
+        "tbl_role": "Rolle", "tbl_period": "Zeitraum", "tbl_sessions": "Sessions", "tbl_devices": "Geräte",
+        "period_now": "jetzt",
+        "months": "Januar,Februar,März,April,Mai,Juni,Juli,August,September,Oktober,November,Dezember",
+        "group_subtitle": "Alle Miniserver dieser Anlage, aktive und beendete Sessions",
+        "group_members": "Miniserver", "ms_subtitle": "Alle Sessions dieses Miniservers, neueste zuerst",
+        "api_title": "API-Zugriff",
+        "api_desc": "Liefert die aktiven Sessions als JSON. Mit ?status=all auch die beendeten.",
+        "api_btn_new": "Neuen Schlüssel erzeugen", "api_new_ok": "Neuer API-Schlüssel erzeugt.",
+        "api_confirm_new": "Neuen Schlüssel erzeugen? Der bisherige funktioniert danach nicht mehr.",
         "tbl_serials": "Seriennummer (MAC)", "tbl_assigned_user": "Zuständig",
         "assign_none": "— niemand —",
         "dash_stat_of": "von", "dash_stat_unlimited": "unbegrenzt",
@@ -310,6 +325,15 @@ TRANSLATIONS = {
         "update_checking": "Checking…", "update_pulling": "Pulling…",
         "update_pull_ok": "Update installed – please restart the server.", "update_pull_fail": "Update failed",
         "audit_update_check": "Update check", "audit_git_pull": "Update installed",
+        "tbl_role": "Role", "tbl_period": "Period", "tbl_sessions": "Sessions", "tbl_devices": "Devices",
+        "period_now": "now",
+        "months": "January,February,March,April,May,June,July,August,September,October,November,December",
+        "group_subtitle": "All Miniservers of this installation, active and ended sessions",
+        "group_members": "Miniservers", "ms_subtitle": "All sessions of this Miniserver, newest first",
+        "api_title": "API access",
+        "api_desc": "Returns the active sessions as JSON. Add ?status=all to include ended ones.",
+        "api_btn_new": "Generate new key", "api_new_ok": "New API key generated.",
+        "api_confirm_new": "Generate a new key? The current one will stop working.",
         "tbl_serials": "Serial Number (MAC)", "tbl_assigned_user": "Assigned To",
         "assign_none": "— nobody —",
         "dash_stat_of": "of", "dash_stat_unlimited": "unlimited",
@@ -377,6 +401,10 @@ def admin_req(f):
     return w
 
 # ── Hilfsfunktionen ────────────────────────────────────────────────────────
+def js_attr(text: str) -> str:
+    """JS-String für HTML-Attribute (onsubmit="…"): Anführungszeichen müssen maskiert sein."""
+    return html.escape(json.dumps(text))
+
 def fmt_bytes(n: int) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if abs(n) < 1024:
@@ -400,38 +428,6 @@ def fmt_duration(seconds: int) -> str:
         m, s = divmod(rem2, 60)
         return f"{d}d {h}h {m}min {s}s"
 
-_SN_RE = re.compile(r'\b(504[Ff]94[0-9A-Fa-f]{6,8})\b')
-
-def find_serials(logfile: str, max_count: int = 3) -> list:
-    """Scan up to 2000 lines of a log file for Loxone serial numbers (504F94...), excluding air devices (504F94FFFE...)."""
-    seen, result = set(), []
-    try:
-        with open(logfile, "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                if i >= 2000:
-                    break
-                for m in _SN_RE.finditer(line):
-                    sn = m.group(1).upper()
-                    if sn.startswith("504F94FFFE"):
-                        continue
-                    if sn not in seen:
-                        seen.add(sn)
-                        result.append(sn)
-                        if len(result) >= max_count:
-                            return result
-    except Exception:
-        pass
-    return result
-
-def stream_serials(s: dict) -> list:
-    """Seriennummer (MAC) des sendenden Miniservers; alte Ordner ohne stream.json: Text-Scan wie bisher."""
-    own = format_serial(s)
-    if own:
-        return [own]
-    if s.get("has_meta"):
-        return []
-    return find_serials(s["logfile"])
-
 LOG_FILE_GLOBS = ("*.log", "*.LxMon")
 
 def log_files_in(folder: Path) -> list:
@@ -446,6 +442,92 @@ def safe_path(base: Path, rel: str) -> Path:
 def stream_stats():
     with _lock:
         return list(active_streams.values()), list(completed_streams)
+
+# ── Sessions → Miniserver → Anlage (Gateway mit seinen Clients) ────────────
+_OVERLAP_SLACK = 600
+
+def build_index() -> tuple[list, dict]:
+    """Ordnet alle Sessions ihrem Miniserver und diese ihrer Anlage zu.
+
+    Miniserver = Seriennummer; ist nur die MAC-Endung bekannt: Endung + IP; sonst nur die IP.
+    Anlage     = Gateway + Clients, verbunden über die Seriennummern, die das Gateway meldet,
+                 oder über die Gateway-IP, die der Client meldet (gleiche Quelle, gleiche Zeit).
+    Rückgabe: (Anlagen neueste zuerst, {Miniserver-ID: Anlage})
+    """
+    active, completed = stream_stats()
+    sessions = []
+    for s, is_active in [(s, True) for s in active] + [(s, False) for s in completed]:
+        s = dict(s, active=is_active)
+        s["t0"] = datetime.fromisoformat(s["start_time"]).timestamp()
+        s["t1"] = max(s["last_seen"], s["t0"])
+        sessions.append(s)
+
+    serial_ips: dict = {}
+    for s in sessions:
+        if s.get("serial"):
+            serial_ips.setdefault(s["serial"], set()).add(s["ip"])
+        for ip, sn in (s.get("clients") or {}).items():
+            if sn:
+                serial_ips.setdefault(sn, set()).add(ip)
+
+    nodes: dict = {}
+    for s in sessions:
+        tail = s.get("mac_tail", "")
+        if not s.get("serial") and tail:
+            hits = [sn for sn, ips in serial_ips.items() if sn.endswith(tail) and s["ip"] in ips]
+            if len(hits) == 1:
+                s["serial"] = hits[0]
+        s["mid"] = s.get("serial") or (f"{tail}-{s['ip']}" if tail else f"ip-{s['ip']}")
+        nodes.setdefault(s["mid"], []).append(s)
+
+    parent = {mid: mid for mid in nodes}
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    by_ip: dict = {}
+    for s in sessions:
+        if s.get("role") != "client":
+            by_ip.setdefault(s["ip"], []).append(s)
+    for s in sessions:
+        for sn in (s.get("clients") or {}).values():
+            if sn in parent:
+                parent[root(sn)] = root(s["mid"])
+        for g in by_ip.get(s.get("gateway_ip") or None, []):
+            if root(g["mid"]) == root(s["mid"]):
+                continue
+            same_source = s.get("ext_ip") and (
+                s["ext_ip"] == g.get("ext_ip")
+                or (s["ext_ip"] == s["ip"] and g.get("ext_ip") == g["ip"]))      # beide direkt im LAN
+            if same_source and s["t0"] - _OVERLAP_SLACK <= g["t1"] and g["t0"] - _OVERLAP_SLACK <= s["t1"]:
+                parent[root(s["mid"])] = root(g["mid"])
+
+    groups: dict = {}
+    for mid, sess in nodes.items():
+        sess.sort(key=lambda s: (s["active"], s["t0"]), reverse=True)
+        groups.setdefault(root(mid), []).append({
+            "mid":      mid,
+            "sessions": sess,
+            "ip":       sess[0]["ip"],
+            "serial":   next((x for x in map(format_serial, sess) if x), ""),
+            "role":     next((s["role"] for s in sess if s.get("role")), ""),
+            "active":   [s for s in sess if s["active"]],
+            "t0":       min(s["t0"] for s in sess),
+            "t1":       max(s["t1"] for s in sess),
+            "bytes":    sum(s["bytes_written"] for s in sess),
+        })
+
+    result, lookup = [], {}
+    for members in groups.values():
+        members.sort(key=lambda n: ({"gateway": 0, "client": 2}.get(n["role"], 1), -n["t1"]))
+        g = {"head": members[0], "members": members}
+        result.append(g)
+        for n in members:
+            lookup[n["mid"]] = g
+    return result, lookup
 
 # ── Loxone Paket-Parser ────────────────────────────────────────────────────
 def extract_messages(data: bytes) -> list:
@@ -659,6 +741,33 @@ def find_own_serial(text: str, ip: str, mac_tail: str) -> str | None:
     return None
 
 
+# Gateway/Client-Verbund: beide Seiten melden den Statusabgleich etwa alle 10 Sekunden.
+#   Gateway: MS state received len 56 from 192.168.178.211 (504F94D0A18C 17031116 564167262 5)
+#            (ältere Firmware ohne Seriennummer in der Klammer)
+#   Client:  MS intercom send state data len 56 V:564167262 to 192.168.178.210
+_GW_STATE_RE = re.compile(r"MS state received len \d+ from (\d+\.\d+\.\d+\.\d+) \((?:([0-9A-F]{12}) )?")
+_CL_STATE_RE = re.compile(r"MS intercom send state data len \d+ V:\d+ to (\d+\.\d+\.\d+\.\d+)")
+
+def learn_relation(s: dict, text: str) -> bool:
+    """Erkennt an einer Meldung, ob der Absender Gateway oder Client ist. True = Metadaten geändert."""
+    m = _GW_STATE_RE.search(text)
+    if m:
+        ip, sn = m.group(1), m.group(2) or ""
+        known = s.get("clients") or {}
+        if s.get("role") == "gateway" and ip in known and (known[ip] == sn or not sn):
+            return False
+        s["role"]    = "gateway"
+        s["clients"] = {**known, ip: sn}      # neues Dict: Webseiten lesen parallel
+        return True
+    m = _CL_STATE_RE.search(text)
+    if m and not m.group(1).endswith(".255"):
+        if s.get("role") == "client" and s.get("gateway_ip") == m.group(1):
+            return False
+        s["role"], s["gateway_ip"] = "client", m.group(1)
+        return True
+    return False
+
+
 def format_serial(s: dict) -> str:
     """Anzeigeform: volle Seriennummer oder 504F94··XXXX solange nur die Endung bekannt ist."""
     if s.get("serial"):
@@ -764,7 +873,8 @@ def lxmon_append(path: str, count: int, entries: list, when: datetime, src_ip: s
 def write_stream_meta(s: dict):
     try:
         meta = {"ip": s["ip"], "ext_ip": s.get("ext_ip", ""), "serial": s.get("serial", ""),
-                "mac_tail": s.get("mac_tail", "")}
+                "mac_tail": s.get("mac_tail", ""), "role": s.get("role", ""),
+                "gateway_ip": s.get("gateway_ip", ""), "clients": s.get("clients", {})}
         (Path(s["logfile"]).parent / "stream.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     except OSError:
         pass
@@ -775,6 +885,36 @@ def read_stream_meta(folder_path: Path) -> dict:
         return json.loads((folder_path / "stream.json").read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+_SCAN_BYTES = 5 * 1024 * 1024
+
+def _scan_old_sessions():
+    """Ergänzt einmalig Rolle und Seriennummer bei Ordnern älterer Versionen (Ergebnis in stream.json)."""
+    with _lock:
+        todo = [s for s in completed_streams if s.get("needs_scan")]
+    for s in todo:
+        folder = Path(s["logfile"]).parent
+        had_meta = (folder / "stream.json").exists()
+        found = {"role": "", "gateway_ip": "", "clients": {}, "serial": s["serial"]}
+        try:
+            with open(s["logfile"], "rb") as f:
+                text = f.read(_SCAN_BYTES).decode("utf-8", errors="replace")
+            if had_meta:      # Ordner vor V1.07 können Meldungen mehrerer Absender mischen
+                for line in text.splitlines():
+                    if "MS state received" in line or "MS intercom send state" in line:
+                        learn_relation(found, line)
+            if not found["serial"]:
+                m = re.search(re.escape(s["ip"].replace(".", "-")) + r"\.([0-9A-Fa-f]{12})\.", text)
+                if m and m.group(1).upper().endswith(s["mac_tail"]):
+                    found["serial"] = m.group(1).upper()
+            with _lock:
+                s.update(found)
+                s["needs_scan"] = False
+            st = folder.stat()
+            write_stream_meta(s)
+            os.utime(folder, (st.st_atime, st.st_mtime))   # Auto-Löschen rechnet mit dem Ordnerdatum
+        except OSError:
+            continue
 
 # ── Startup: vorhandene Log-Ordner als beendete Sessions laden ────────────
 def _load_existing_sessions():
@@ -809,7 +949,10 @@ def _load_existing_sessions():
                 "ext_ip":        meta.get("ext_ip", ""),
                 "serial":        meta.get("serial", ""),
                 "mac_tail":      meta.get("mac_tail", ""),
-                "has_meta":      bool(meta),
+                "role":          meta.get("role", ""),
+                "gateway_ip":    meta.get("gateway_ip", ""),
+                "clients":       meta.get("clients", {}),
+                "needs_scan":    "role" not in meta,
                 "folder":        name,
                 "logfile":       str(log_files[-1]),
                 "last_seen":     end_mtime,
@@ -921,9 +1064,10 @@ def udp_listener():
     LOG_BASE_DIR.mkdir(exist_ok=True)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", UDP_PORT))
+    port = load_settings()["udp_port"]
+    sock.bind(("0.0.0.0", port))
     sock.settimeout(1.0)
-    print(f"[UDP] Lausche auf Port {UDP_PORT}")
+    print(f"[UDP] Lausche auf Port {port}")
 
     while True:
         try:
@@ -959,6 +1103,9 @@ def _new_stream(key: str, ip: str, ext_ip: str, now: float) -> dict:
         "lxmon_count":   0,
         "serial":        "",
         "mac_tail":      "",
+        "role":          "",          # "gateway" | "client" | "" (unbekannt / Einzelgerät)
+        "gateway_ip":    "",          # nur Client: IP seines Gateways
+        "clients":       {},          # nur Gateway: {Client-IP: Seriennummer}
         "last_seen":     now,
         "bytes_written": 0,
         "start_time":    datetime.now().isoformat(),
@@ -1052,6 +1199,8 @@ def _handle_datagram(data: bytes, ext_ip: str):
                 seqs[seq_key] = info["seq"]
                 entries.append((pk, ""))
                 text = info["text"]
+                if text.startswith("MS ") and learn_relation(s, text):
+                    meta_changed = True
                 if text and not s["serial"]:
                     sn = find_own_serial(text, ip, s["mac_tail"])
                     if sn:
@@ -1343,11 +1492,11 @@ input:focus, select:focus { outline: none; border-color: var(--green);
 .mono { font-family: "Consolas", "Courier New", monospace; }
 .role-admin { color: var(--green-dark); font-weight: 700; }
 .role-user  { color: var(--muted); }
-th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
-th.sortable:hover { color: var(--text); background: #f0f0f0; }
-th.sortable::after { content: " ⇅"; font-size: .7em; color: #ccc; }
-th.sort-asc::after  { content: " ▲"; color: var(--green); }
-th.sort-desc::after { content: " ▼"; color: var(--green); }
+.row-link { color: var(--green-dark); font-weight: 700; text-decoration: none; }
+.row-link:hover { text-decoration: underline; }
+tr.month td { background: #fafafa; color: var(--muted); font-size: 11px; font-weight: 700;
+              text-transform: uppercase; letter-spacing: .06em; padding: 8px 16px; }
+.assign-sel { font-size: 12px; padding: 3px 6px; cursor: pointer; }
 .terminal { background: #0d1117; border-radius: var(--radius); padding: 16px;
             font-family: "Consolas","Courier New",monospace; font-size: 12.5px;
             line-height: 1.55; color: #c9d1d9; overflow-y: auto;
@@ -1529,14 +1678,92 @@ def logout():
 # ══════════════════════════════════════════════════════════════════════════
 # Dashboard
 # ══════════════════════════════════════════════════════════════════════════
+def _auto_refresh(markup: str) -> str:
+    return markup.replace("</head>", '<meta http-equiv="refresh" content="10"></head>', 1)
+
+def _card(title: str, content: str, badge: str = "") -> str:
+    return f'<div class="card"><div class="card-header"><h2>{title}</h2>{badge}</div>{content}</div>'
+
+def _table(heads: list, rows: str) -> str:
+    ths = "".join(f"<th>{h}</th>" for h in heads)
+    return f'<div class="tbl-wrap"><table><thead><tr>{ths}</tr></thead><tbody>{rows}</tbody></table></div>'
+
+def _status_badge(is_active: bool) -> str:
+    color, key = ("green", "badge_active") if is_active else ("gray", "badge_ended")
+    return f'<span class="badge badge-{color}"><span class="pulse pulse-{color}"></span>{t(key)}</span>'
+
+def _role_badge(role: str, empty: str = "—") -> str:
+    if role not in ("gateway", "client"):
+        return empty
+    return f'<span class="badge badge-{"green" if role == "gateway" else "gray"}">{role.capitalize()}</span>'
+
+def _node_title(n: dict) -> str:
+    return f'{n["serial"]} · {n["ip"]}' if n["serial"] else n["ip"]
+
+def _fmt_period(t0: float, t1: float, running: bool) -> str:
+    a, b  = datetime.fromtimestamp(t0), datetime.fromtimestamp(t1)
+    start = a.strftime("%Y-%m-%d %H:%M")
+    if running:
+        return f'{start} – {t("period_now")}'
+    return f'{start} – {b.strftime("%H:%M" if a.date() == b.date() else "%Y-%m-%d %H:%M")}'
+
+def _month_label(ym: str) -> str:
+    year, month = ym.split("-")
+    return f'{t("months").split(",")[int(month) - 1]} {year}'
+
+def _group_table(groups: list, running: bool) -> str:
+    """Eine Zeile pro Anlage; running = Zahlen der laufenden, sonst der beendeten Sessions."""
+    entries = []
+    for g in groups:
+        sess = [(n, s) for n in g["members"] for s in n["sessions"] if s["active"] == running]
+        entries.append((max(s["t1"] for _, s in sess), g, sess))
+    entries.sort(key=lambda e: e[0], reverse=True)
+    rows = ""
+    for last, g, sess in entries:
+        head = g["head"]
+        mids = {n["mid"] for n, _ in sess}
+        link = (url_for("anlage", mid=head["mid"]) if len(g["members"]) > 1
+                else url_for("miniserver", mid=head["mid"]))
+        when = (t("before_n_s", n=max(0, int(time.time() - last))) if running
+                else datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M"))
+        devices = " ".join(_role_badge(n["role"], '<span class="badge badge-gray">Miniserver</span>')
+                           for n in g["members"] if n["mid"] in mids)
+        rows += f"""
+        <tr>
+          <td>{_status_badge(running)}</td>
+          <td><a class="row-link mono" href="{link}">{head["serial"] or "—"}</a></td>
+          <td class="mono">{head["ip"]}</td>
+          <td>{devices}</td>
+          <td>{when}</td>
+          <td>{len(sess)}</td>
+          <td class="size">{fmt_bytes(sum(s["bytes_written"] for _, s in sess))}</td>
+          <td><a class="btn btn-sm btn-outline" href="{link}">{t("btn_open")}</a></td>
+        </tr>"""
+    return _table([t("tbl_status"), t("tbl_serials"), t("tbl_ip"), t("tbl_devices"),
+                   t("tbl_last_pkt"), t("tbl_sessions"), t("tbl_volume"), t("tbl_actions")], rows)
+
+_ASSIGN_JS = """
+<script>
+document.addEventListener('change', function(e) {
+  if (!e.target.classList.contains('assign-sel')) return;
+  var sel = e.target;
+  var fd  = new FormData();
+  fd.append('folder', sel.dataset.folder);
+  fd.append('user',   sel.value);
+  sel.style.opacity = '0.5';
+  fetch('/api/assign', {method:'POST', body:fd})
+    .then(function(r){ return r.json(); })
+    .then(function(){ sel.style.opacity = '1'; })
+    .catch(function(){ sel.style.opacity = '1'; });
+});
+</script>"""
+
 @app.route("/")
 @login_req
 def dashboard():
     active, completed = stream_stats()
-    now = time.time()
     cfg = load_settings()
-
-    ip_set     = {s["ip"] for s in active + completed}
+    groups, lookup = build_index()
     disk_bytes = _total_log_size()
     max_gb     = cfg.get("max_storage_gb", 0)
     if max_gb > 0:
@@ -1556,7 +1783,7 @@ def dashboard():
     <div class="lbl">{t('dash_stat_completed')}</div>
   </div>
   <div class="stat-card">
-    <div class="val">{len(ip_set)}</div>
+    <div class="val">{len(lookup)}</div>
     <div class="lbl">{t('dash_stat_servers')}</div>
   </div>
   <div class="stat-card">
@@ -1566,184 +1793,25 @@ def dashboard():
   </div>
 </div>"""
 
-    sort_js = """
-<script>
-function sortTable(th) {
-  var table = th.closest('table');
-  var tbody = table.querySelector('tbody');
-  var idx   = Array.from(th.parentNode.children).indexOf(th);
-  var asc   = th.classList.contains('sort-desc');
-  table.querySelectorAll('th.sortable').forEach(function(h){ h.classList.remove('sort-asc','sort-desc'); });
-  th.classList.add(asc ? 'sort-asc' : 'sort-desc');
-  var rows = Array.from(tbody.querySelectorAll('tr'));
-  rows.sort(function(a,b){
-    var av = a.cells[idx] ? a.cells[idx].innerText.trim() : '';
-    var bv = b.cells[idx] ? b.cells[idx].innerText.trim() : '';
-    return asc ? av.localeCompare(bv) : bv.localeCompare(av);
-  });
-  rows.forEach(function(r){ tbody.appendChild(r); });
-}
-document.addEventListener('change', function(e) {
-  if (!e.target.classList.contains('assign-sel')) return;
-  var sel = e.target;
-  var fd  = new FormData();
-  fd.append('folder', sel.dataset.folder);
-  fd.append('user',   sel.value);
-  sel.style.opacity = '0.5';
-  fetch('/api/assign', {method:'POST', body:fd})
-    .then(function(r){ return r.json(); })
-    .then(function(){ sel.style.opacity = '1'; })
-    .catch(function(){ sel.style.opacity = '1'; });
-});
-</script>"""
-
-    assignments = load_assignments()
-    all_users   = list(load_users().keys())
-
-    def _serial_badges(serials: list) -> str:
-        if not serials:
-            return '<span style="color:#bbb;font-size:11px">—</span>'
-        badges = " ".join(
-            f'<span style="font-family:monospace;font-size:11px;background:#f0f0f0;'
-            f'border:1px solid #ddd;border-radius:3px;padding:1px 5px;white-space:nowrap">{sn}</span>'
-            for sn in serials
-        )
-        return f'<span style="display:inline-flex;gap:4px;flex-wrap:nowrap">{badges}</span>'
-
-    def _user_select(folder: str) -> str:
-        current = assignments.get(folder, "")
-        opts = f'<option value="">{t("assign_none")}</option>'
-        for u in sorted(all_users):
-            sel = 'selected' if u == current else ''
-            opts += f'<option value="{u}" {sel}>{u}</option>'
-        return (f'<select class="assign-sel" data-folder="{folder}" '
-                f'style="font-size:12px;padding:3px 6px;border:1px solid var(--border);'
-                f'border-radius:var(--radius);background:#fff;cursor:pointer">{opts}</select>')
-
-    if active:
-        rows = ""
-        for s in sorted(active, key=lambda x: x["last_seen"], reverse=True):
-            age     = int(now - s["last_seen"])
-            dur     = int(now - datetime.fromisoformat(s["start_time"]).timestamp())
-            folder  = s.get("folder", s["ip"].replace(":", "_"))
-            serials = stream_serials(s)
-            rows += f"""
-            <tr>
-              <td><span class="badge badge-green"><span class="pulse pulse-green"></span>{t('badge_active')}</span></td>
-              <td class="mono"><strong>{s['ip']}</strong></td>
-              <td>{s['start_time'].replace('T',' ')[:19]}</td>
-              <td>{fmt_duration(dur)}</td>
-              <td>{t('before_n_s', n=age)}</td>
-              <td class="size">{fmt_bytes(s['bytes_written'])}</td>
-              <td>{_serial_badges(serials)}</td>
-              <td>{_user_select(folder)}</td>
-              <td>
-                <div class="actions">
-                  <a class="btn btn-sm btn-outline" href="{url_for('files', folder=folder)}">{t('btn_folder')}</a>
-                  <a class="btn btn-sm btn-primary" href="{url_for('download_folder', folder=folder)}">{t('btn_zip')}</a>
-                  <a class="btn btn-sm btn-success" href="{url_for('live_stream', ip=s['ip'], folder=folder)}">{t('btn_live')}</a>
-                  <button class="btn btn-sm btn-danger" disabled title="{t('err_delete_active')}"
-                          style="opacity:.4;cursor:not-allowed">{t('btn_delete')}</button>
-                </div>
-              </td>
-            </tr>"""
-        active_card = f"""
-        <div class="card">
-          <div class="card-header">
-            <h2>{t('dash_active_streams')}</h2>
-            <span class="badge badge-green"><span class="pulse pulse-green"></span>{t('badge_active_count', n=len(active))}</span>
-          </div>
-          <div class="tbl-wrap">
-            <table id="tbl-active">
-              <thead><tr>
-                <th>{t('tbl_status')}</th>
-                <th class="sortable" onclick="sortTable(this)">{t('tbl_ip')}</th>
-                <th class="sortable" onclick="sortTable(this)">{t('tbl_start')}</th>
-                <th>{t('tbl_runtime')}</th><th>{t('tbl_last_pkt')}</th>
-                <th>{t('tbl_volume')}</th>
-                <th>{t('tbl_serials')}</th>
-                <th>{t('tbl_assigned_user')}</th>
-                <th>{t('tbl_actions')}</th>
-              </tr></thead>
-              <tbody>{rows}</tbody>
-            </table>
-          </div>
-        </div>"""
+    running = [g for g in groups if any(n["active"] for n in g["members"])]
+    ended   = [g for g in groups if any(len(n["sessions"]) > len(n["active"]) for n in g["members"])]
+    if running:
+        active_card = _card(t("dash_active_streams"), _group_table(running, True),
+                            f'<span class="badge badge-green"><span class="pulse pulse-green"></span>'
+                            f'{t("badge_active_count", n=len(active))}</span>')
     else:
-        active_card = f"""
-        <div class="card">
-          <div class="card-header"><h2>{t('dash_active_streams')}</h2></div>
+        active_card = _card(t("dash_active_streams"), f"""
           <div class="empty">
             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
               <circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>
             </svg>
             <p>{t('dash_no_active', port=cfg['udp_port'])}</p>
-          </div>
-        </div>"""
-
-    if completed:
-        rows = ""
-        for s in completed[:100]:
-            dur = ""
-            try:
-                start = datetime.fromisoformat(s["start_time"])
-                end   = datetime.fromisoformat(s["end_time"])
-                dur   = fmt_duration(int((end - start).total_seconds()))
-            except Exception:
-                pass
-            folder  = s.get("folder", s["ip"].replace(":", "_"))
-            serials = stream_serials(s)
-            rows += f"""
-            <tr>
-              <td><span class="badge badge-gray"><span class="pulse pulse-gray"></span>{t('badge_ended')}</span></td>
-              <td class="mono">{s['ip']}</td>
-              <td>{s['start_time'].replace('T',' ')[:19]}</td>
-              <td>{s.get('end_time','—').replace('T',' ')[:19]}</td>
-              <td>{dur}</td>
-              <td class="size">{fmt_bytes(s['bytes_written'])}</td>
-              <td>{_serial_badges(serials)}</td>
-              <td>{_user_select(folder)}</td>
-              <td>
-                <div class="actions">
-                  <a class="btn btn-sm btn-outline" href="{url_for('files', folder=folder)}">{t('btn_folder')}</a>
-                  <a class="btn btn-sm btn-primary" href="{url_for('download_folder', folder=folder)}">{t('btn_zip')}</a>
-                  <form class="inline" method="post" action="{url_for('delete_folder')}"
-                        onsubmit="return confirm({json.dumps(t('confirm_delete_folder', name=folder))})">
-                    <input type="hidden" name="folder" value="{folder}">
-                    <input type="hidden" name="next" value="dashboard">
-                    <button class="btn btn-sm btn-danger">{t('btn_delete')}</button>
-                  </form>
-                </div>
-              </td>
-            </tr>"""
-        completed_card = f"""
-        <div class="card">
-          <div class="card-header">
-            <h2>{t('dash_completed')}</h2>
-            <span class="badge badge-gray">{t('badge_total', n=len(completed))}</span>
-          </div>
-          <div class="tbl-wrap">
-            <table id="tbl-completed">
-              <thead><tr>
-                <th>{t('tbl_status')}</th>
-                <th class="sortable" onclick="sortTable(this)">{t('tbl_ip')}</th>
-                <th class="sortable" onclick="sortTable(this)">{t('tbl_start')}</th>
-                <th class="sortable" onclick="sortTable(this)">{t('tbl_end')}</th>
-                <th>{t('tbl_duration')}</th><th>{t('tbl_volume')}</th>
-                <th>{t('tbl_serials')}</th>
-                <th>{t('tbl_assigned_user')}</th>
-                <th>{t('tbl_actions')}</th>
-              </tr></thead>
-              <tbody>{rows}</tbody>
-            </table>
-          </div>
-        </div>"""
+          </div>""")
+    if ended:
+        completed_card = _card(t("dash_completed"), _group_table(ended, False),
+                               f'<span class="badge badge-gray">{t("badge_total", n=len(completed))}</span>')
     else:
-        completed_card = f"""
-        <div class="card">
-          <div class="card-header"><h2>{t('dash_completed')}</h2></div>
-          <div class="empty"><p>{t('dash_no_completed')}</p></div>
-        </div>"""
+        completed_card = _card(t("dash_completed"), f'<div class="empty"><p>{t("dash_no_completed")}</p></div>')
 
     header = f"""
     <div class="page-header">
@@ -1752,9 +1820,108 @@ document.addEventListener('change', function(e) {
     </div>
     <div class="refresh-note">{t('dash_refresh')}</div>"""
 
-    meta_refresh = '<meta http-equiv="refresh" content="10">'
-    result = page(header + stats + active_card + completed_card + sort_js, t("dash_title"), "dashboard")
-    return result.replace("</head>", f"{meta_refresh}</head>", 1)
+    return _auto_refresh(page(header + stats + active_card + completed_card, t("dash_title"), "dashboard"))
+
+# ══════════════════════════════════════════════════════════════════════════
+# Anlage (Gateway + Clients) und einzelner Miniserver
+# ══════════════════════════════════════════════════════════════════════════
+@app.route("/anlage/<mid>")
+@login_req
+def anlage(mid: str):
+    group = build_index()[1].get(mid)
+    if not group:
+        return redirect(url_for("dashboard"))
+    rows = ""
+    for n in group["members"]:
+        link = url_for("miniserver", mid=n["mid"])
+        live = ""
+        if n["active"]:
+            s = n["active"][0]
+            live = (f'<a class="btn btn-sm btn-success" '
+                    f'href="{url_for("live_stream", ip=s["ip"], folder=s["folder"])}">{t("btn_live")}</a>')
+        rows += f"""
+        <tr>
+          <td>{_status_badge(bool(n["active"]))}</td>
+          <td>{_role_badge(n["role"])}</td>
+          <td><a class="row-link mono" href="{link}">{n["serial"] or "—"}</a></td>
+          <td class="mono">{n["ip"]}</td>
+          <td>{_fmt_period(n["t0"], n["t1"], bool(n["active"]))}</td>
+          <td>{len(n["sessions"])}</td>
+          <td class="size">{fmt_bytes(n["bytes"])}</td>
+          <td><div class="actions"><a class="btn btn-sm btn-outline" href="{link}">{t("btn_open")}</a>{live}</div></td>
+        </tr>"""
+    table = _table([t("tbl_status"), t("tbl_role"), t("tbl_serials"), t("tbl_ip"), t("tbl_period"),
+                    t("tbl_sessions"), t("tbl_volume"), t("tbl_actions")], rows)
+    title = _node_title(group["head"])
+    body = (f'<div class="page-header"><h1 class="mono">{title}</h1><p>{t("group_subtitle")}</p></div>'
+            f'<div class="bc"><a href="{url_for("dashboard")}">{t("dash_title")}</a>'
+            f'<span class="bc-sep">›</span><span class="mono">{title}</span></div>'
+            + _card(t("group_members"), table))
+    return _auto_refresh(page(body, title, "dashboard"))
+
+
+@app.route("/miniserver/<mid>")
+@login_req
+def miniserver(mid: str):
+    group = build_index()[1].get(mid)
+    if not group:
+        return redirect(url_for("dashboard"))
+    node        = next(n for n in group["members"] if n["mid"] == mid)
+    assignments = load_assignments()
+    all_users   = sorted(load_users())
+    rows, month = "", None
+    for s in node["sessions"]:
+        m = datetime.fromtimestamp(s["t0"]).strftime("%Y-%m")
+        if not s["active"] and m != month:
+            month = m
+            rows += f'<tr class="month"><td colspan="6">{_month_label(m)}</td></tr>'
+        folder = s["folder"]
+        opts = f'<option value="">{t("assign_none")}</option>' + "".join(
+            f'<option value="{html.escape(u)}" {"selected" if u == assignments.get(folder) else ""}>'
+            f'{html.escape(u)}</option>' for u in all_users)
+        if s["active"]:
+            extra = (f'<a class="btn btn-sm btn-success" href="{url_for("live_stream", ip=s["ip"], folder=folder)}">'
+                     f'{t("btn_live")}</a>')
+        else:
+            extra = f"""
+              <form class="inline" method="post" action="{url_for('delete_folder')}"
+                    onsubmit="return confirm({js_attr(t('confirm_delete_folder', name=folder))})">
+                <input type="hidden" name="folder" value="{folder}">
+                <input type="hidden" name="next" value="miniserver">
+                <input type="hidden" name="mid" value="{mid}">
+                <button class="btn btn-sm btn-danger">{t('btn_delete')}</button>
+              </form>"""
+        end = time.time() if s["active"] else s["t1"]
+        rows += f"""
+        <tr>
+          <td>{_status_badge(s["active"])}</td>
+          <td>{_fmt_period(s["t0"], s["t1"], s["active"])}</td>
+          <td>{fmt_duration(max(0, int(end - s["t0"])))}</td>
+          <td class="size">{fmt_bytes(s["bytes_written"])}</td>
+          <td><select class="assign-sel" data-folder="{folder}">{opts}</select></td>
+          <td><div class="actions">
+            <a class="btn btn-sm btn-outline" href="{url_for('files', folder=folder)}">{t('btn_folder')}</a>
+            <a class="btn btn-sm btn-primary" href="{url_for('download_folder', folder=folder)}">{t('btn_zip')}</a>
+            {extra}
+          </div></td>
+        </tr>"""
+    table = _table([t("tbl_status"), t("tbl_period"), t("tbl_duration"), t("tbl_volume"),
+                    t("tbl_assigned_user"), t("tbl_actions")], rows)
+    title  = _node_title(node)
+    parent = ""
+    if len(group["members"]) > 1:
+        head   = group["head"]
+        parent = (f'<a class="mono" href="{url_for("anlage", mid=head["mid"])}">{_node_title(head)}</a>'
+                  f'<span class="bc-sep">›</span>')
+    body = (f'<div class="page-header"><h1 class="mono">{title} {_role_badge(node["role"], "")}</h1>'
+            f'<p>{t("ms_subtitle")}</p></div>'
+            f'<div class="bc"><a href="{url_for("dashboard")}">{t("dash_title")}</a><span class="bc-sep">›</span>'
+            f'{parent}<span class="mono">{title}</span></div>'
+            + _card(t("tbl_sessions"), table,
+                    f'<span class="badge badge-gray">{t("badge_total", n=len(node["sessions"]))}</span>')
+            + _ASSIGN_JS)
+    result = page(body, title, "dashboard")
+    return _auto_refresh(result) if node["active"] else result
 
 # ══════════════════════════════════════════════════════════════════════════
 # Datei-Browser
@@ -1792,7 +1959,7 @@ def files():
                       <a class="btn btn-sm btn-outline" href="{url_for('files', folder=name)}">{t('btn_open')}</a>
                       <a class="btn btn-sm btn-primary" href="{url_for('download_folder', folder=name)}">{t('btn_zip_dl')}</a>
                       <form class="inline" method="post" action="{url_for('delete_folder')}"
-                            onsubmit="return confirm({json.dumps(t('confirm_delete_folder', name=name))})">
+                            onsubmit="return confirm({js_attr(t('confirm_delete_folder', name=name))})">
                         <input type="hidden" name="folder" value="{name}">
                         <button class="btn btn-sm btn-danger">{t('btn_delete')}</button>
                       </form>
@@ -1851,7 +2018,7 @@ def files():
                   <a class="btn btn-sm btn-success"
                      href="{url_for('download_file_single', folder=folder, filename=f.name)}">{t('btn_download')}</a>
                   <form class="inline" method="post" action="{url_for('delete_file')}"
-                        onsubmit="return confirm({json.dumps(t('confirm_delete_file', name=f.name))})">
+                        onsubmit="return confirm({js_attr(t('confirm_delete_file', name=f.name))})">
                     <input type="hidden" name="folder"   value="{folder}">
                     <input type="hidden" name="filename" value="{f.name}">
                     <button class="btn btn-sm btn-danger">{t('btn_delete')}</button>
@@ -1877,7 +2044,7 @@ def files():
                    f'{t("files_zip_download", size=fmt_bytes(total_size))}</a>')
         del_btn = f"""
         <form class="inline" method="post" action="{url_for('delete_folder')}"
-              onsubmit="return confirm({json.dumps(t('files_confirm_folder', name=folder))})">
+              onsubmit="return confirm({js_attr(t('files_confirm_folder', name=folder))})">
           <input type="hidden" name="folder" value="{folder}">
           <button class="btn btn-danger">{t('files_delete_folder')}</button>
         </form>"""
@@ -1966,18 +2133,22 @@ def delete_file():
 @login_req
 def delete_folder():
     folder    = request.form.get("folder", "").strip()
-    next_page = request.form.get("next", "files")   # "dashboard" oder "files"
+    next_page = request.form.get("next", "files")   # "dashboard", "miniserver" oder "files"
+    if next_page == "miniserver":
+        back = url_for("miniserver", mid=request.form.get("mid") or "-")
+    else:
+        back = url_for("dashboard" if next_page == "dashboard" else "files")
     try:
         path = safe_path(LOG_BASE_DIR, folder)
     except Exception:
         flash(t("files_invalid_path"), "error")
-        return redirect(url_for("dashboard" if next_page == "dashboard" else "files"))
+        return redirect(back)
     # Aktive Streams dürfen nicht gelöscht werden
     with _lock:
         active_folders = {s.get("folder") for s in active_streams.values()}
     if folder in active_folders:
         flash(t("err_delete_active"), "error")
-        return redirect(url_for("dashboard" if next_page == "dashboard" else "files"))
+        return redirect(back)
 
     if path.is_dir():
         shutil.rmtree(path)
@@ -1989,7 +2160,7 @@ def delete_folder():
             completed_streams = [s for s in completed_streams if s.get("folder") != folder]
     else:
         flash(t("folder_not_found"), "error")
-    return redirect(url_for("dashboard" if next_page == "dashboard" else "files"))
+    return redirect(back)
 
 # ══════════════════════════════════════════════════════════════════════════
 # Live Stream
@@ -2128,7 +2299,7 @@ def users():
         you      = f' <span style="font-size:11px;color:var(--muted)">{t("users_you")}</span>' if is_self else ""
         del_btn  = "" if is_self else f"""
             <form class="inline" method="post" action="{url_for('user_delete')}"
-                  onsubmit="return confirm({json.dumps(t('confirm_delete_user', name=uname))})">
+                  onsubmit="return confirm({js_attr(t('confirm_delete_user', name=uname))})">
               <input type="hidden" name="username" value="{uname}">
               <button class="btn btn-sm btn-danger">{t('btn_delete')}</button>
             </form>"""
@@ -2331,7 +2502,7 @@ def einstellungen():
             flash(t("settings_err"), "error")
             return redirect(url_for("einstellungen"))
 
-        cfg = {"http_port": http_port, "udp_port": udp_port,
+        cfg = {**old_cfg, "http_port": http_port, "udp_port": udp_port,
                "stream_timeout": timeout, "auto_delete_days": auto_delete,
                "max_storage_gb": max_storage, "max_log_size_mb": max_log_size}
         save_settings(cfg)
@@ -2429,8 +2600,20 @@ def einstellungen():
       <div class="card-body">
         <p style="font-size:13px;color:var(--muted);margin-bottom:16px">{t('settings_restart_desc')}</p>
         <form method="post" action="{url_for('restart_server')}"
-              onsubmit="return confirm({json.dumps(t('confirm_restart'))})">
+              onsubmit="return confirm({js_attr(t('confirm_restart'))})">
           <button class="btn btn-danger">{t('btn_restart')}</button>
+        </form>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <div class="card-header"><h2>{t('api_title')}</h2></div>
+      <div class="card-body">
+        <p style="font-size:13px;color:var(--muted);margin-bottom:12px">{t('api_desc')}</p>
+        <p class="mono" style="margin-bottom:8px">GET {html.escape(url_for('api_sessions', _external=True))}</p>
+        <p class="mono" style="margin-bottom:16px;word-break:break-all">X-API-Key: {html.escape(api_key())}</p>
+        <form method="post" action="{url_for('api_new_key')}"
+              onsubmit="return confirm({js_attr(t('api_confirm_new'))})">
+          <button class="btn btn-secondary">{t('api_btn_new')}</button>
         </form>
       </div>
     </div>
@@ -2572,6 +2755,62 @@ def api_git_pull():
     return jsonify({"ok": ok, "msg": msg})
 
 # ══════════════════════════════════════════════════════════════════════════
+# API: Sessions auslesen
+# ══════════════════════════════════════════════════════════════════════════
+def _api_authorized() -> bool:
+    if session.get("user") in load_users():
+        return True
+    given = request.headers.get("X-API-Key") or request.args.get("key", "")
+    return secrets.compare_digest(given.encode(), api_key().encode())
+
+@app.route("/api/sessions")
+def api_sessions():
+    """Aktive Sessions als JSON; ?status=ended oder ?status=all für beendete bzw. alle."""
+    if not _api_authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    status = request.args.get("status", "active")
+    if status not in ("active", "ended", "all"):
+        return jsonify({"error": "status must be active, ended or all"}), 400
+
+    def iso(ts: float) -> str:
+        return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+    now, result = time.time(), []
+    for g in build_index()[0]:
+        gateways   = [n for n in g["members"] if n["role"] == "gateway"]
+        gw_serial  = next((s["serial"] for n in gateways for s in n["sessions"] if s.get("serial")), None)
+        for n in g["members"]:
+            for s in n["sessions"]:
+                if status != "all" and s["active"] != (status == "active"):
+                    continue
+                result.append({
+                    "status":           "active" if s["active"] else "ended",
+                    "ip":               s["ip"],
+                    "source_ip":        s.get("ext_ip") or None,
+                    "serial":           s.get("serial") or None,      # null, bis sie vollständig bekannt ist
+                    "serial_suffix":    s.get("mac_tail") or None,
+                    "role":             n["role"] or None,
+                    "gateway_serial":   gw_serial,
+                    "start":            iso(s["t0"]),
+                    "last_packet":      iso(s["t1"]),
+                    "duration_seconds": max(0, int((now if s["active"] else s["t1"]) - s["t0"])),
+                    "bytes":            s["bytes_written"],
+                    "folder":           s["folder"],
+                })
+    result.sort(key=lambda r: r["last_packet"], reverse=True)
+    return jsonify({"version": VERSION, "time": iso(now), "count": len(result), "sessions": result})
+
+@app.route("/api/new_key", methods=["POST"])
+@admin_req
+def api_new_key():
+    cfg = load_settings()
+    cfg["api_key"] = secrets.token_hex(24)
+    save_settings(cfg)
+    add_audit(t("audit_settings"), t("api_title"))
+    flash(t("api_new_ok"), "success")
+    return redirect(url_for("einstellungen"))
+
+# ══════════════════════════════════════════════════════════════════════════
 # Zuordnung (User-Assignment pro Session)
 # ══════════════════════════════════════════════════════════════════════════
 @app.route("/api/assign", methods=["POST"])
@@ -2649,9 +2888,10 @@ def verlauf():
 if __name__ == "__main__":
     LOG_BASE_DIR.mkdir(exist_ok=True)
     load_users()
+    api_key()
     _load_existing_sessions()
 
-    for target in (udp_listener, stream_monitor):
+    for target in (udp_listener, stream_monitor, _scan_old_sessions):
         threading.Thread(target=target, daemon=True).start()
 
     cfg = load_settings()
