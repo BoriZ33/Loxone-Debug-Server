@@ -3,7 +3,7 @@
 A local server for receiving, storing, and displaying debug streams from the Loxone Miniserver.  
 Data is received via UDP and managed through a web interface in the browser.
 
-![Loxone Debug Server](https://img.shields.io/badge/Version-1.10-69A533?style=flat-square)
+![Loxone Debug Server](https://img.shields.io/badge/Version-1.11-69A533?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Flask](https://img.shields.io/badge/Flask-3.0+-000000?style=flat-square&logo=flask)
 
@@ -83,7 +83,7 @@ Overview in three levels. Active streams and ended sessions are shown separately
 
 1. **Dashboard** — one row per installation (Gateway with its Clients, or a single Miniserver)
 2. **Installation** — all its Miniservers with role (Gateway / Client), IP, serial number and recorded period; *Live* button if active
-3. **Miniserver** — all sessions, running ones first, then past ones by month, with period, duration, volume and assigned user
+3. **Miniserver** — recordings by month and day; clicking a day expands its files (grouped by hour) on the same page, including session, assigned user and a link to the whole session
 
 Installations with only one Miniserver open directly at level 3. From level 2 on, running and past sessions are shown together.
 
@@ -91,7 +91,9 @@ Installations with only one Miniserver open directly at level 3. From level 2 on
 - A serial number is shown as `504F94··19C2` until the full number has been seen in a log message
 - Folders recorded before V1.07 may mix several senders and are listed by IP unless the serial number is certain
 
-**Actions per session:** *Folder* (file browser), *ZIP* (download), *Live* (active only), *Delete* (ended only)
+**Download logs:** Levels 2 and 3 show a calendar at the top. Pick a day or a whole month, the Miniservers (Gateway and/or Client) and the format (`.log`, `.LxMon` or both). Only days with recordings can be selected.
+
+**Actions per day:** *ZIP* (download), *Live* (today, if active), *Delete*. Deleting a day keeps files that are still being written or also contain data of another day.
 
 The page refreshes automatically every 10 seconds.
 
@@ -249,6 +251,12 @@ In Loxone Config under **Miniserver → Settings → Logging & Monitoring**:
 ---
 
 ## Changelog
+
+### V1.11
+- **Day view:** recordings of a Miniserver are listed by month and day instead of by session; days expand on the same page
+- **Calendar download:** ZIP for a day or month, for Gateway and/or Client, as `.log`, `.LxMon` or both
+- Log files are split at midnight
+- ZIP downloads are streamed instead of being built in memory, so very large recordings can be downloaded
 
 ### V1.10
 - **API:** `GET /api/sessions` lists active (optionally ended) sessions with IP, serial number and role, protected by an API key
