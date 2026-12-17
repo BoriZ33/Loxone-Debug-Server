@@ -7,9 +7,9 @@ Loxone Debug Server V1.02
 """
 
 import html, io, json, os, re, socket, struct, sys, threading, hashlib, secrets, time, shutil, zipfile, subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from flask import (Flask, request, send_file, redirect, url_for,
+from flask import (Flask, Response, request, send_file, redirect, url_for,
                    session, flash, abort, get_flashed_messages, jsonify)
 from functools import wraps
 
@@ -20,7 +20,7 @@ AUDIT_FILE       = Path("audit.json")
 SETTINGS_FILE    = Path("settings.json")
 ASSIGNMENTS_FILE = Path("assignments.json")
 STREAM_TIMEOUT = 30
-VERSION        = "V1.10"
+VERSION        = "V1.11"
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)
@@ -203,11 +203,18 @@ TRANSLATIONS = {
         "update_checking": "Prüfe…", "update_pulling": "Wird geladen…",
         "update_pull_ok": "Update installiert – bitte Server neu starten.", "update_pull_fail": "Update fehlgeschlagen",
         "audit_update_check": "Update geprüft", "audit_git_pull": "Update installiert",
+        "weekdays": "Mo,Di,Mi,Do,Fr,Sa,So", "date_fmt": "%d.%m.%Y",
+        "tbl_day": "Tag", "tbl_days": "Tage", "tbl_files": "Dateien", "n_days": "{n} Tag(e)",
+        "installation": "Anlage", "session_one": "Session", "btn_session_folder": "Ganze Session",
+        "pick_title": "Logs herunterladen", "pick_month": "Ganzer Monat", "pick_format": "Format",
+        "confirm_delete_day": "Alle Log-Dateien vom {day} löschen?\n{ms}",
+        "day_deleted": "{n} Datei(en) gelöscht.",
+        "day_kept": "{n} Datei(en) behalten: noch aktiv oder mit Daten eines anderen Tages.",
         "tbl_role": "Rolle", "tbl_period": "Zeitraum", "tbl_sessions": "Sessions", "tbl_devices": "Geräte",
         "period_now": "jetzt",
         "months": "Januar,Februar,März,April,Mai,Juni,Juli,August,September,Oktober,November,Dezember",
-        "group_subtitle": "Alle Miniserver dieser Anlage, aktive und beendete Sessions",
-        "group_members": "Miniserver", "ms_subtitle": "Alle Sessions dieses Miniservers, neueste zuerst",
+        "group_subtitle": "Alle Miniserver dieser Anlage, laufende und vergangene Aufzeichnungen",
+        "group_members": "Miniserver", "ms_subtitle": "Aufzeichnungen nach Tagen, neueste zuerst",
         "api_title": "API-Zugriff",
         "api_desc": "Liefert die aktiven Sessions als JSON. Mit ?status=all auch die beendeten.",
         "api_btn_new": "Neuen Schlüssel erzeugen", "api_new_ok": "Neuer API-Schlüssel erzeugt.",
@@ -325,11 +332,18 @@ TRANSLATIONS = {
         "update_checking": "Checking…", "update_pulling": "Pulling…",
         "update_pull_ok": "Update installed – please restart the server.", "update_pull_fail": "Update failed",
         "audit_update_check": "Update check", "audit_git_pull": "Update installed",
+        "weekdays": "Mon,Tue,Wed,Thu,Fri,Sat,Sun", "date_fmt": "%Y-%m-%d",
+        "tbl_day": "Day", "tbl_days": "Days", "tbl_files": "Files", "n_days": "{n} day(s)",
+        "installation": "Installation", "session_one": "Session", "btn_session_folder": "Whole session",
+        "pick_title": "Download logs", "pick_month": "Whole month", "pick_format": "Format",
+        "confirm_delete_day": "Delete all log files of {day}?\n{ms}",
+        "day_deleted": "{n} file(s) deleted.",
+        "day_kept": "{n} file(s) kept: still active or containing data of another day.",
         "tbl_role": "Role", "tbl_period": "Period", "tbl_sessions": "Sessions", "tbl_devices": "Devices",
         "period_now": "now",
         "months": "January,February,March,April,May,June,July,August,September,October,November,December",
-        "group_subtitle": "All Miniservers of this installation, active and ended sessions",
-        "group_members": "Miniservers", "ms_subtitle": "All sessions of this Miniserver, newest first",
+        "group_subtitle": "All Miniservers of this installation, running and past recordings",
+        "group_members": "Miniservers", "ms_subtitle": "Recordings by day, newest first",
         "api_title": "API access",
         "api_desc": "Returns the active sessions as JSON. Add ?status=all to include ended ones.",
         "api_btn_new": "Generate new key", "api_new_ok": "New API key generated.",
@@ -528,6 +542,86 @@ def build_index() -> tuple[list, dict]:
         for n in members:
             lookup[n["mid"]] = g
     return result, lookup
+
+# ── Log-Dateien nach Tagen ─────────────────────────────────────────────────
+_LOG_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})(?:_\d+)*\.(log|LxMon)$")
+
+def session_files(s: dict) -> list:
+    """Log-Dateien einer Session mit Zeitraum. Beginn = Dateiname, Ende = letzte Änderung
+    (höchstens Beginn der nächsten Datei, falls der Ordner kopiert wurde)."""
+    files = []
+    try:
+        entries = list(os.scandir(LOG_BASE_DIR / s["folder"]))
+    except OSError:
+        return files
+    for e in entries:
+        if not e.name.endswith((".log", ".LxMon")):
+            continue
+        try:
+            st = e.stat()
+        except OSError:
+            continue
+        m  = _LOG_NAME_RE.match(e.name)
+        t0 = datetime.strptime(m.group(1), "%Y-%m-%d_%H-%M-%S").timestamp() if m else st.st_mtime
+        files.append({"folder": s["folder"], "name": e.name, "fmt": e.name.rsplit(".", 1)[1].lower(),
+                      "size": st.st_size, "t0": t0, "t1": max(t0, st.st_mtime)})
+    files.sort(key=lambda f: (f["fmt"], f["t0"], f["name"]))
+    for a, b in zip(files, files[1:]):
+        if a["fmt"] == b["fmt"]:
+            a["t1"] = min(a["t1"], b["t0"])
+    for f in files:
+        d, last = datetime.fromtimestamp(f["t0"]).date(), datetime.fromtimestamp(f["t1"]).date()
+        f["days"] = []
+        while d <= last:
+            f["days"].append(d.isoformat())
+            d += timedelta(days=1)
+    return files
+
+def node_files(node: dict) -> list:
+    return [f for s in node["sessions"] for f in session_files(s)]
+
+def in_period(f: dict, period: str) -> bool:
+    """period = Tag (JJJJ-MM-TT) oder Monat (JJJJ-MM)."""
+    return any(d.startswith(period) for d in f["days"])
+
+_PERIOD_RE = re.compile(r"^\d{4}-\d{2}(-\d{2})?$")
+
+class _ZipSink:
+    """Schreibziel ohne seek: zipfile erzeugt damit ein Archiv, das laufend gesendet werden kann."""
+    def __init__(self):
+        self.parts = []
+    def write(self, data):
+        self.parts.append(bytes(data))
+        return len(data)
+    def flush(self):
+        pass
+    def drain(self) -> bytes:
+        data, self.parts = b"".join(self.parts), []
+        return data
+
+def zip_response(files: list, zip_name: str) -> Response:
+    """Sendet [(Pfad, Name im Archiv)] als ZIP, ohne das Archiv im Speicher oder auf Platte aufzubauen."""
+    def generate():
+        sink = _ZipSink()
+        with zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path, arcname in files:
+                try:
+                    info = zipfile.ZipInfo.from_file(path, arcname)
+                    src  = open(path, "rb")
+                except OSError:          # zwischenzeitlich gelöscht
+                    continue
+                left = info.file_size    # aktive Dateien wachsen weiter: nur der Stand von jetzt
+                info.compress_type  = zipfile.ZIP_DEFLATED
+                info._compresslevel = 1
+                with src, zf.open(info, "w", force_zip64=True) as dst:
+                    while left > 0 and (chunk := src.read(min(left, 1 << 20))):
+                        left -= len(chunk)
+                        dst.write(chunk)
+                        yield sink.drain()
+                yield sink.drain()
+        yield sink.drain()
+    return Response(generate(), mimetype="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{zip_name}"'})
 
 # ── Loxone Paket-Parser ────────────────────────────────────────────────────
 def extract_messages(data: bytes) -> list:
@@ -1124,7 +1218,8 @@ def _rotate_if_needed(s: dict):
             too_big = Path(s["logfile"]).stat().st_size >= max_mb * 1024 * 1024
         except OSError:
             pass
-    if not too_big and s["lxmon_count"] < LXMON_MAX_LINES:
+    new_day = Path(s["logfile"]).name[:10] != datetime.now().strftime("%Y-%m-%d")   # Dateien tageweise trennen
+    if not too_big and not new_day and s["lxmon_count"] < LXMON_MAX_LINES:
         return
     ip_dir = Path(s["logfile"]).parent
     new_ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -1496,6 +1591,31 @@ input:focus, select:focus { outline: none; border-color: var(--green);
 .row-link:hover { text-decoration: underline; }
 tr.month td { background: #fafafa; color: var(--muted); font-size: 11px; font-weight: 700;
               text-transform: uppercase; letter-spacing: .06em; padding: 8px 16px; }
+tr.month[data-month], tr.day { cursor: pointer; }
+.day-btn { background: none; border: none; padding: 0; font: inherit; font-weight: 700;
+           color: var(--green-dark); cursor: pointer; }
+tr.detail > td, tbody tr.detail:hover > td { background: #f4f6f2; padding: 14px 20px; }
+tr.detail .card { margin-bottom: 12px; }
+tr.detail .tbl-wrap { max-height: 420px; overflow-y: auto; }
+tr.month .arrow, tr.day .arrow { display: inline-block; width: 14px; color: var(--green); }
+.picker { display: flex; flex-wrap: wrap; gap: 32px; padding: 20px; }
+.cal { width: 280px; }
+.cal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin-bottom: 10px; text-align: center; }
+.cal-grid span { font-size: 11px; font-weight: 700; color: var(--muted); padding: 4px 0; }
+.cal-grid button { padding: 7px 0; border: 1px solid #b7dfa0; border-radius: var(--radius); cursor: pointer;
+                   background: var(--green-light); color: var(--green-dark); font-weight: 700; font-size: 13px; }
+.cal-grid button:hover { border-color: var(--green); }
+.cal-grid button:disabled { background: none; border-color: transparent; color: #bbb; font-weight: 400; cursor: default; }
+.cal-grid button.sel, #cal-month.sel { background: var(--green); color: #fff; }
+.cal-head button:disabled { opacity: .3; cursor: default; }
+.pick-side { display: flex; flex-direction: column; gap: 12px; min-width: 300px; }
+.pick-label { font-size: 16px; font-weight: 700; }
+.pick-ms, .pick-fmt { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 400;
+                      color: var(--text); text-transform: none; letter-spacing: 0; }
+.pick-ms { cursor: pointer; }
+.pick-size { color: var(--muted); font-size: 12px; }
+.off { opacity: .4; cursor: default; }
 .assign-sel { font-size: 12px; padding: 3px 6px; cursor: pointer; }
 .terminal { background: #0d1117; border-radius: var(--radius); padding: 16px;
             font-family: "Consolas","Courier New",monospace; font-size: 12.5px;
@@ -1711,6 +1831,179 @@ def _month_label(ym: str) -> str:
     year, month = ym.split("-")
     return f'{t("months").split(",")[int(month) - 1]} {year}'
 
+def _day_label(day: str) -> str:
+    d = datetime.strptime(day, "%Y-%m-%d")
+    return f'{t("weekdays").split(",")[d.weekday()]} {d.strftime(t("date_fmt"))}'
+
+def _day_span(files: list, day: str) -> str:
+    """Aufgezeichnete Uhrzeit innerhalb des Tages (erste bis letzte Datei)."""
+    start = datetime.strptime(day, "%Y-%m-%d")
+    end   = start + timedelta(days=1)
+    t0 = max(min(f["t0"] for f in files), start.timestamp())
+    t1 = max(f["t1"] for f in files)
+    last = "24:00" if t1 >= end.timestamp() else datetime.fromtimestamp(t1).strftime("%H:%M")
+    return f'{datetime.fromtimestamp(t0).strftime("%H:%M")} – {last}'
+
+def _ms_breadcrumb(group: dict, node: dict) -> str:
+    sep   = '<span class="bc-sep">›</span>'
+    parts = [f'<a href="{url_for("dashboard")}">{t("dash_title")}</a>']
+    if len(group["members"]) > 1:
+        head = group["head"]
+        parts.append(f'<a href="{url_for("anlage", mid=head["mid"])}">{t("installation")} '
+                     f'<span class="mono">{head["serial"] or head["ip"]}</span></a>')
+    parts.append(f'<span>{node["role"].capitalize() or "Miniserver"} <span class="mono">{node["ip"]}</span></span>')
+    return f'<div class="bc">{sep.join(parts)}</div>'
+
+def _live_part(content: str, running: bool) -> str:
+    """Bereich, der bei laufenden Streams alle 10 s erneuert wird, ohne die Kalenderauswahl zu verlieren."""
+    return f'<div id="live">{content}</div>' + (_LIVE_JS if running else "")
+
+_LIVE_JS = """
+<script>
+setInterval(function() {
+  fetch(location.href).then(function(r){ return r.text(); }).then(function(txt) {
+    var fresh = new DOMParser().parseFromString(txt, 'text/html').getElementById('live');
+    if (!fresh) { location.reload(); return; }
+    document.getElementById('live').innerHTML = fresh.innerHTML;
+    if (window.showMonths) showMonths();
+  }).catch(function(){});
+}, 10000);
+</script>"""
+
+_MONTH_JS = """
+<script>
+var openMonths = {}, openDays = {};      // openDays: Tag -> aufgeklappte Detailzeile
+function showMonths() {
+  document.querySelectorAll('tr.month[data-month]').forEach(function(h, i) {
+    var m = h.dataset.month;
+    if (!(m in openMonths)) openMonths[m] = i === 0;
+    h.querySelector('.arrow').textContent = openMonths[m] ? '▾' : '▸';
+    document.querySelectorAll('tr.day[data-in="' + m + '"]').forEach(function(r) {
+      var detail = openDays[r.dataset.day];
+      r.hidden = !openMonths[m];
+      r.querySelector('.arrow').textContent = detail ? '▾' : '▸';
+      r.querySelector('.day-btn').setAttribute('aria-expanded', !!detail);
+      if (detail) { detail.hidden = r.hidden; if (r.nextSibling !== detail) r.after(detail); }
+    });
+  });
+}
+document.addEventListener('click', function(e) {
+  if (e.target.closest('a, form, tr.detail')) return;
+  var h = e.target.closest('tr.month[data-month]'), r = e.target.closest('tr.day');
+  if (h) {
+    openMonths[h.dataset.month] = !openMonths[h.dataset.month];
+  } else if (r) {
+    var day = r.dataset.day, tr = openDays[day];
+    if (tr) { tr.remove(); delete openDays[day]; }
+    else {
+      tr = openDays[day] = document.createElement('tr');
+      tr.className = 'detail';
+      tr.innerHTML = '<td colspan="5">…</td>';
+      fetch(r.dataset.url).then(function(x){ if (!x.ok) throw x.status; return x.text(); })
+        .then(function(txt){ tr.firstChild.innerHTML = txt; })
+        .catch(function(err){ tr.firstChild.textContent = 'Error ' + err; });
+    }
+  } else return;
+  showMonths();
+});
+showMonths();
+</script>"""
+
+def _picker(group: dict, files: dict, selected: list) -> str:
+    """Kalender: Tag oder Monat und Miniserver wählen, dann ZIP laden. Nur Tage mit Daten sind wählbar."""
+    periods: dict = {}
+    for mid, flist in files.items():
+        for f in flist:
+            for p in {*f["days"], *(d[:7] for d in f["days"])}:
+                sums = periods.setdefault(p, {}).setdefault(mid, {"log": [0, 0], "lxmon": [0, 0]})[f["fmt"]]
+                sums[0] += 1
+                sums[1] += f["size"]
+    if not periods:
+        return ""
+    data = {"periods": periods, "url": url_for("download_period", mid=group["head"]["mid"], period="PERIOD"),
+            "months": t("months").split(","), "weekdays": t("weekdays").split(","), "files": t("tbl_files"),
+            "whole": t("pick_month")}
+    boxes = "".join(
+        f'<label class="pick-ms"><input type="checkbox" value="{n["mid"]}" {"checked" if n["mid"] in selected else ""}>'
+        f'{_role_badge(n["role"], "Miniserver")} <span class="mono">{n["ip"]}</span><span class="pick-size"></span></label>'
+        for n in group["members"])
+    content = f"""
+    <div class="picker" id="picker">
+      <div class="cal">
+        <div class="cal-head"><button type="button" class="btn btn-sm btn-secondary" id="cal-prev">‹</button>
+          <strong id="cal-title"></strong>
+          <button type="button" class="btn btn-sm btn-secondary" id="cal-next">›</button></div>
+        <div class="cal-grid" id="cal-grid"></div>
+        <button type="button" class="btn btn-sm btn-outline" id="cal-month"></button>
+      </div>
+      <div class="pick-side">
+        <div class="pick-label" id="pick-label"></div>
+        {boxes}
+        <label class="pick-fmt">{t("pick_format")}
+          <select id="pick-fmt"><option value="all">.log + .LxMon</option><option value="log">.log</option>
+            <option value="lxmon">.LxMon</option></select></label>
+        <div><a class="btn btn-primary" id="pick-go">{t("btn_zip_dl")}</a> <span class="pick-size" id="pick-sum"></span></div>
+      </div>
+    </div>
+    <script>
+    (function() {{
+      var D = {json.dumps(data).replace("<", chr(92) + "u003c")};
+      {_PICKER_JS}
+    }})();
+    </script>"""
+    return _card(t("pick_title"), content)
+
+_PICKER_JS = """
+var $ = function(id) { return document.getElementById(id); };
+var months = Object.keys(D.periods).filter(function(p){ return p.length === 7; }).sort();
+var sel = Object.keys(D.periods).filter(function(p){ return p.length === 10; }).sort().pop();
+var view = months.indexOf(sel.slice(0, 7));
+function size(n) {
+  var u = ['B','KB','MB','GB','TB'], i = 0;
+  while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return n.toFixed(1) + ' ' + u[i];
+}
+function name(m) { return D.months[+m.slice(5) - 1] + ' ' + m.slice(0, 4); }
+function draw() {
+  var m = months[view], y = +m.slice(0, 4), mo = +m.slice(5), grid = $('cal-grid');
+  $('cal-title').textContent = name(m);
+  $('cal-prev').disabled = view === 0;
+  $('cal-next').disabled = view === months.length - 1;
+  $('cal-month').textContent = D.whole + ': ' + name(m);
+  $('cal-month').classList.toggle('sel', sel === m);
+  grid.textContent = '';
+  D.weekdays.forEach(function(w){ var e = document.createElement('span'); e.textContent = w; grid.appendChild(e); });
+  for (var i = (new Date(y, mo - 1, 1).getDay() + 6) % 7; i > 0; i--) grid.appendChild(document.createElement('i'));
+  for (var d = 1, n = new Date(y, mo, 0).getDate(); d <= n; d++) {
+    var b = document.createElement('button'), key = m + '-' + (d < 10 ? '0' : '') + d;
+    b.type = 'button'; b.textContent = d; b.dataset.day = key; b.disabled = !D.periods[key];
+    b.className = key === sel || sel === m && D.periods[key] ? 'sel' : '';
+    grid.appendChild(b);
+  }
+  var fmt = $('pick-fmt').value, count = 0, bytes = 0, q = [];
+  document.querySelectorAll('.pick-ms').forEach(function(l) {
+    var box = l.querySelector('input'), p = D.periods[sel][box.value], c = 0, s = 0;
+    if (p) ['log', 'lxmon'].forEach(function(f){ if (fmt === 'all' || fmt === f) { c += p[f][0]; s += p[f][1]; } });
+    box.disabled = !c;
+    l.classList.toggle('off', !c);
+    l.querySelector('.pick-size').textContent = c ? size(s) : '–';
+    if (c && box.checked) { count += c; bytes += s; q.push('mid=' + encodeURIComponent(box.value)); }
+  });
+  $('pick-label').textContent = sel.length === 7 ? name(sel)
+    : D.weekdays[(new Date(+sel.slice(0, 4), +sel.slice(5, 7) - 1, +sel.slice(8)).getDay() + 6) % 7] + ' ' + (+sel.slice(8)) + '. ' + name(sel.slice(0, 7));
+  $('pick-sum').textContent = count ? count + ' ' + D.files + ' · ' + size(bytes) : '';
+  var go = $('pick-go');
+  go.classList.toggle('off', !count);
+  if (count) go.href = D.url.replace('PERIOD', sel) + '?' + q.join('&') + '&fmt=' + fmt; else go.removeAttribute('href');
+}
+$('cal-prev').onclick = function() { view--; draw(); };
+$('cal-next').onclick = function() { view++; draw(); };
+$('cal-month').onclick = function() { sel = months[view]; draw(); };
+$('cal-grid').onclick = function(e) { if (e.target.dataset.day) { sel = e.target.dataset.day; draw(); } };
+$('picker').addEventListener('change', draw);
+draw();
+"""
+
 def _group_table(groups: list, running: bool) -> str:
     """Eine Zeile pro Anlage; running = Zahlen der laufenden, sonst der beendeten Sessions."""
     entries = []
@@ -1831,7 +2124,8 @@ def anlage(mid: str):
     group = build_index()[1].get(mid)
     if not group:
         return redirect(url_for("dashboard"))
-    rows = ""
+    files = {n["mid"]: node_files(n) for n in group["members"]}
+    rows  = ""
     for n in group["members"]:
         link = url_for("miniserver", mid=n["mid"])
         live = ""
@@ -1846,18 +2140,19 @@ def anlage(mid: str):
           <td><a class="row-link mono" href="{link}">{n["serial"] or "—"}</a></td>
           <td class="mono">{n["ip"]}</td>
           <td>{_fmt_period(n["t0"], n["t1"], bool(n["active"]))}</td>
-          <td>{len(n["sessions"])}</td>
-          <td class="size">{fmt_bytes(n["bytes"])}</td>
+          <td>{len({d for f in files[n["mid"]] for d in f["days"]})}</td>
+          <td class="size">{fmt_bytes(sum(f["size"] for f in files[n["mid"]]))}</td>
           <td><div class="actions"><a class="btn btn-sm btn-outline" href="{link}">{t("btn_open")}</a>{live}</div></td>
         </tr>"""
     table = _table([t("tbl_status"), t("tbl_role"), t("tbl_serials"), t("tbl_ip"), t("tbl_period"),
-                    t("tbl_sessions"), t("tbl_volume"), t("tbl_actions")], rows)
+                    t("tbl_days"), t("tbl_volume"), t("tbl_actions")], rows)
     title = _node_title(group["head"])
     body = (f'<div class="page-header"><h1 class="mono">{title}</h1><p>{t("group_subtitle")}</p></div>'
             f'<div class="bc"><a href="{url_for("dashboard")}">{t("dash_title")}</a>'
             f'<span class="bc-sep">›</span><span class="mono">{title}</span></div>'
-            + _card(t("group_members"), table))
-    return _auto_refresh(page(body, title, "dashboard"))
+            + _picker(group, files, [n["mid"] for n in group["members"]])
+            + _live_part(_card(t("group_members"), table), any(n["active"] for n in group["members"])))
+    return page(body, title, "dashboard")
 
 
 @app.route("/miniserver/<mid>")
@@ -1866,62 +2161,109 @@ def miniserver(mid: str):
     group = build_index()[1].get(mid)
     if not group:
         return redirect(url_for("dashboard"))
+    node  = next(n for n in group["members"] if n["mid"] == mid)
+    files = {n["mid"]: node_files(n) for n in group["members"]}
+    days: dict = {}
+    for f in files[mid]:
+        for d in f["days"]:
+            days.setdefault(d, []).append(f)
+    today, rows, month = datetime.now().strftime("%Y-%m-%d"), "", None
+    for day in sorted(days, reverse=True):
+        if day[:7] != month:
+            month   = day[:7]
+            mfiles  = [f for f in files[mid] if in_period(f, month)]
+            rows += f"""
+            <tr class="month" data-month="{month}">
+              <td colspan="3"><span class="arrow">▸</span> {_month_label(month)}
+                · {t("n_days", n=sum(d.startswith(month) for d in days))}</td>
+              <td class="size">{fmt_bytes(sum(f["size"] for f in mfiles))}</td>
+              <td><a class="btn btn-sm btn-primary"
+                     href="{url_for('download_period', mid=mid, period=month)}">{t('btn_zip')}</a></td>
+            </tr>"""
+        dfiles  = days[day]
+        running = next((s for s in node["active"] if day == today), None)
+        live    = (f'<a class="btn btn-sm btn-success" href="{url_for("live_stream", ip=running["ip"], folder=running["folder"])}">'
+                   f'{t("btn_live")}</a>') if running else ""
+        rows += f"""
+        <tr class="day" data-in="{month}" data-day="{day}" data-url="{url_for('day_details', mid=mid, day=day)}">
+          <td><span class="arrow">▸</span> <button type="button" class="day-btn">{_day_label(day)}</button> {_status_badge(True) if running else ""}</td>
+          <td>{_day_span(dfiles, day)}</td>
+          <td>{len(dfiles)}</td>
+          <td class="size">{fmt_bytes(sum(f["size"] for f in dfiles))}</td>
+          <td><div class="actions">
+            <a class="btn btn-sm btn-primary" href="{url_for('download_period', mid=mid, period=day)}">{t('btn_zip')}</a>
+            {live}
+            <form class="inline" method="post" action="{url_for('delete_day')}"
+                  onsubmit="return confirm({js_attr(t('confirm_delete_day', day=_day_label(day), ms=_node_title(node)))})">
+              <input type="hidden" name="mid" value="{mid}">
+              <input type="hidden" name="day" value="{day}">
+              <button class="btn btn-sm btn-danger">{t('btn_delete')}</button>
+            </form>
+          </div></td>
+        </tr>"""
+    table = _table([t("tbl_day"), t("tbl_period"), t("tbl_files"), t("tbl_volume"), t("tbl_actions")], rows)
+    title = _node_title(node)
+    body  = (f'<div class="page-header"><h1 class="mono">{title} {_role_badge(node["role"], "")}</h1>'
+             f'<p>{t("ms_subtitle")}</p></div>'
+             + _ms_breadcrumb(group, node)
+             + _picker(group, files, [mid])
+             + _live_part(_card(t("tbl_days"), table,
+                                f'<span class="badge badge-gray">{t("n_days", n=len(days))}</span>'),
+                          bool(node["active"]))
+             + _MONTH_JS + _ASSIGN_JS)
+    return page(body, title, "dashboard")
+
+
+@app.route("/miniserver/<mid>/<day>")
+@login_req
+def day_details(mid: str, day: str):
+    """HTML-Ausschnitt mit den Dateien eines Tages; wird in der Tagesliste aufgeklappt."""
+    group = build_index()[1].get(mid)
+    if not group:
+        abort(404)
     node        = next(n for n in group["members"] if n["mid"] == mid)
     assignments = load_assignments()
     all_users   = sorted(load_users())
-    rows, month = "", None
+    cards = ""
     for s in node["sessions"]:
-        m = datetime.fromtimestamp(s["t0"]).strftime("%Y-%m")
-        if not s["active"] and m != month:
-            month = m
-            rows += f'<tr class="month"><td colspan="6">{_month_label(m)}</td></tr>'
+        pairs: dict = {}
+        for f in session_files(s):
+            if day in f["days"]:
+                pairs.setdefault(f["name"].rsplit(".", 1)[0], {})[f["fmt"]] = f
+        if not pairs:
+            continue
+        rows, hour = "", None
+        for base, pair in sorted(pairs.items(), key=lambda p: min(f["t0"] for f in p[1].values()), reverse=True):
+            t0   = min(f["t0"] for f in pair.values())
+            t1   = max(f["t1"] for f in pair.values())
+            name = datetime.fromtimestamp(t0).strftime("%H")
+            if datetime.fromtimestamp(t0).strftime("%Y-%m-%d") != day:
+                name = "00"                       # Datei vom Vortag, läuft über Mitternacht
+            if name != hour:
+                hour  = name
+                rows += f'<tr class="month"><td colspan="4">{hour}:00 – {hour}:59</td></tr>'
+            links = " ".join(
+                f'<a class="btn btn-sm btn-success" '
+                f'href="{url_for("download_file_single", folder=s["folder"], filename=pair[x]["name"])}">'
+                f'.{pair[x]["name"].rsplit(".", 1)[1]} · {fmt_bytes(pair[x]["size"])}</a>'
+                for x in ("log", "lxmon") if x in pair)
+            rows += f"""
+            <tr>
+              <td>{_fmt_period(t0, t1, False)}</td>
+              <td class="mono">{base}</td>
+              <td class="size">{fmt_bytes(sum(f["size"] for f in pair.values()))}</td>
+              <td><div class="actions">{links}</div></td>
+            </tr>"""
         folder = s["folder"]
         opts = f'<option value="">{t("assign_none")}</option>' + "".join(
             f'<option value="{html.escape(u)}" {"selected" if u == assignments.get(folder) else ""}>'
             f'{html.escape(u)}</option>' for u in all_users)
-        if s["active"]:
-            extra = (f'<a class="btn btn-sm btn-success" href="{url_for("live_stream", ip=s["ip"], folder=folder)}">'
-                     f'{t("btn_live")}</a>')
-        else:
-            extra = f"""
-              <form class="inline" method="post" action="{url_for('delete_folder')}"
-                    onsubmit="return confirm({js_attr(t('confirm_delete_folder', name=folder))})">
-                <input type="hidden" name="folder" value="{folder}">
-                <input type="hidden" name="next" value="miniserver">
-                <input type="hidden" name="mid" value="{mid}">
-                <button class="btn btn-sm btn-danger">{t('btn_delete')}</button>
-              </form>"""
-        end = time.time() if s["active"] else s["t1"]
-        rows += f"""
-        <tr>
-          <td>{_status_badge(s["active"])}</td>
-          <td>{_fmt_period(s["t0"], s["t1"], s["active"])}</td>
-          <td>{fmt_duration(max(0, int(end - s["t0"])))}</td>
-          <td class="size">{fmt_bytes(s["bytes_written"])}</td>
-          <td><select class="assign-sel" data-folder="{folder}">{opts}</select></td>
-          <td><div class="actions">
-            <a class="btn btn-sm btn-outline" href="{url_for('files', folder=folder)}">{t('btn_folder')}</a>
-            <a class="btn btn-sm btn-primary" href="{url_for('download_folder', folder=folder)}">{t('btn_zip')}</a>
-            {extra}
-          </div></td>
-        </tr>"""
-    table = _table([t("tbl_status"), t("tbl_period"), t("tbl_duration"), t("tbl_volume"),
-                    t("tbl_assigned_user"), t("tbl_actions")], rows)
-    title  = _node_title(node)
-    parent = ""
-    if len(group["members"]) > 1:
-        head   = group["head"]
-        parent = (f'<a class="mono" href="{url_for("anlage", mid=head["mid"])}">{_node_title(head)}</a>'
-                  f'<span class="bc-sep">›</span>')
-    body = (f'<div class="page-header"><h1 class="mono">{title} {_role_badge(node["role"], "")}</h1>'
-            f'<p>{t("ms_subtitle")}</p></div>'
-            f'<div class="bc"><a href="{url_for("dashboard")}">{t("dash_title")}</a><span class="bc-sep">›</span>'
-            f'{parent}<span class="mono">{title}</span></div>'
-            + _card(t("tbl_sessions"), table,
-                    f'<span class="badge badge-gray">{t("badge_total", n=len(node["sessions"]))}</span>')
-            + _ASSIGN_JS)
-    result = page(body, title, "dashboard")
-    return _auto_refresh(result) if node["active"] else result
+        tools = (f'<div class="actions">{_status_badge(s["active"])}<label>{t("tbl_assigned_user")}</label>'
+                 f'<select class="assign-sel" data-folder="{folder}">{opts}</select>'
+                 f'<a class="btn btn-sm btn-outline" href="{url_for("files", folder=folder)}">{t("btn_session_folder")}</a></div>')
+        cards += _card(f'{t("session_one")} {_fmt_period(s["t0"], s["t1"], s["active"])}',
+                       _table([t("tbl_period"), t("files_col_filename"), t("tbl_volume"), t("btn_download")], rows), tools)
+    return cards or f'<div class="empty"><p>{t("files_no_logs_folder")}</p></div>'
 
 # ══════════════════════════════════════════════════════════════════════════
 # Datei-Browser
@@ -2098,16 +2440,80 @@ def download_folder(folder: str):
         flash(t("files_no_dl"), "error")
         return redirect(url_for("files", folder=folder))
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in sorted(logs):
-            zf.write(f, arcname=f.name)
-    buf.seek(0)
-
-    display_ip = folder.replace("_", "-")
-    zip_name   = f"loxone-debug-{display_ip}.zip"
     add_audit(t("audit_dl_zip"), f"{folder} ({len(logs)} files)")
-    return send_file(buf, as_attachment=True, download_name=zip_name, mimetype="application/zip")
+    return zip_response([(f, f.name) for f in sorted(logs)], f"loxone-debug-{folder.replace('_', '-')}.zip")
+
+
+@app.route("/download_period/<mid>/<period>")
+@login_req
+def download_period(mid: str, period: str):
+    """ZIP eines Tages oder Monats; ?mid=… (mehrfach) wählt Miniserver der Anlage, ?fmt=log|lxmon das Format."""
+    group = build_index()[1].get(mid)
+    if not group or not _PERIOD_RE.match(period):
+        abort(404)
+    wanted = request.args.getlist("mid") or [mid]
+    fmt    = request.args.get("fmt", "all")
+    files  = []
+    for n in group["members"]:
+        if n["mid"] in wanted:
+            prefix = (n["role"] or "miniserver").capitalize()
+            files += [(LOG_BASE_DIR / f["folder"] / f["name"], f'{prefix}_{f["folder"]}/{f["name"]}')
+                      for f in node_files(n) if in_period(f, period) and fmt in ("all", f["fmt"])]
+    if not files:
+        flash(t("files_no_dl"), "error")
+        return redirect(url_for("miniserver", mid=mid))
+    add_audit(t("audit_dl_zip"), f'{period}: {", ".join(wanted)} ({len(files)} files)')
+    name = re.sub(r"[^0-9A-Za-z.-]", "-", group["head"].get("serial") or group["head"]["ip"])
+    return zip_response(sorted(files), f"loxone-debug-{name}-{period}.zip")
+
+
+@app.route("/delete_day", methods=["POST"])
+@login_req
+def delete_day():
+    """Löscht die Dateien eines Tages. Laufende Dateien und solche über Mitternacht bleiben erhalten."""
+    global completed_streams
+    mid, day = request.form.get("mid", ""), request.form.get("day", "")
+    group = build_index()[1].get(mid)
+    if not group:
+        return redirect(url_for("dashboard"))
+    node = next(n for n in group["members"] if n["mid"] == mid)
+    deleted = kept = 0
+    for s in node["sessions"]:
+        files = [f for f in session_files(s) if day in f["days"]]
+        with _lock:
+            current = {Path(a[k]).name for a in active_streams.values() if a["folder"] == s["folder"]
+                       for k in ("logfile", "lxmon")}
+        size = 0
+        for f in files:
+            if f["days"] != [day] or f["name"] in current:
+                kept += 1
+                continue
+            try:
+                (LOG_BASE_DIR / f["folder"] / f["name"]).unlink()
+            except OSError:
+                kept += 1
+                continue
+            deleted += 1
+            size    += f["size"]
+        if not size and not files:
+            continue
+        folder = LOG_BASE_DIR / s["folder"]
+        rest   = sorted(folder.glob("*.log"))
+        with _lock:
+            live = next((x for x in [*active_streams.values(), *completed_streams] if x["folder"] == s["folder"]), None)
+            if live:
+                live["bytes_written"] = max(0, live["bytes_written"] - size)
+            if not s["active"] and live:
+                if log_files_in(folder):
+                    if rest:
+                        live["logfile"] = str(rest[-1])
+                else:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    completed_streams = [x for x in completed_streams if x["folder"] != s["folder"]]
+    if deleted:
+        add_audit(t("audit_del_file"), f"{mid} {day} ({deleted} files)")
+    flash(t("day_deleted", n=deleted) + (" " + t("day_kept", n=kept) if kept else ""), "success" if deleted else "error")
+    return redirect(url_for("miniserver", mid=mid))
 
 
 @app.route("/delete_file", methods=["POST"])
@@ -2133,11 +2539,8 @@ def delete_file():
 @login_req
 def delete_folder():
     folder    = request.form.get("folder", "").strip()
-    next_page = request.form.get("next", "files")   # "dashboard", "miniserver" oder "files"
-    if next_page == "miniserver":
-        back = url_for("miniserver", mid=request.form.get("mid") or "-")
-    else:
-        back = url_for("dashboard" if next_page == "dashboard" else "files")
+    next_page = request.form.get("next", "files")   # "dashboard" oder "files"
+    back = url_for("dashboard" if next_page == "dashboard" else "files")
     try:
         path = safe_path(LOG_BASE_DIR, folder)
     except Exception:
